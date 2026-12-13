@@ -19,6 +19,7 @@ _INTERNAL_PREFIXES = ("jev_",)
 _DELEGATED_CHILD_ENV_MARKER = "HERMES_DELEGATED_CHILD_CONTEXT"
 _TERMINAL_READY_CONTROL = "COMPLETE_READY"
 _TERMINAL_READY_RULE = "jev:work-terminal-ready"
+_STALE_RUN_MARKER = "stale run cannot mutate current supervision state"
 _CONTROLLER_COMPLETION_DISPATCH = ContextVar("jev_controller_completion_dispatch", default=False)
 _CONTROLLER_COMPLETION_ATTEMPTS = 3
 
@@ -66,6 +67,17 @@ def _kanban_authority_bypass(tool_name: str, args: dict[str, Any] | None) -> str
         lifecycle in blob for lifecycle in ("kanban_complete", "kanban_block", "kanban_request_review", "kanban_request_changes")
     ):
         return "Kanban lifecycle tools are directly listed; generic tool wrappers/searches cannot be used for lifecycle mutation."
+    if name == "execute_code" and any(
+        marker in blob for marker in (
+            "complete_task(", ".complete_task(", "hermes kanban complete",
+            "_kanban_done.py", "_finish_kanban.py", "complete_task.py", "complete_task2.py",
+            "adapter.complete(", "hermes_nerve.work.kanban_adapter", "canonicalkanbanadapter",
+        )
+    ):
+        return (
+            "Executing code that invokes Kanban completion machinery is forbidden; "
+            "completion is controller-owned - use the native kanban_complete tool."
+        )
     if name in {"terminal", "terminal.exec", "shell", "bash"}:
         if any(marker in blob for marker in lifecycle_cli) or ("hermes kanban" in blob and any(token in blob for token in (" complete ", " block ", " request-review ", " request-changes "))):
             return "Kanban lifecycle mutation must use controller-owned native lifecycle dispatch, not terminal/CLI."
@@ -137,19 +149,18 @@ def _terminal_state(control: dict[str, Any] | None) -> str:
 
 
 def _worker_completion_intent(tool_name: str, args: dict[str, Any] | None) -> bool:
-    """Recognize attempts by the model to finish the board outside controller hooks."""
-    name = str(tool_name or "")
-    if name == "kanban_complete":
-        return True
-    blob = _serialized_args(args)
-    markers = (
-        "kanban_complete", "hermes kanban complete", "complete_task(", ".complete_task(",
-        "_kanban_done.py", "_finish_kanban.py", "complete_task.py", "complete_task2.py",
-        "canonicalkanbanadapter", "adapter.complete(", "hermes_nerve.work.kanban_adapter",
-    )
-    if any(marker in blob for marker in markers):
-        return True
-    return "hermes kanban" in blob and " complete " in f" {blob} "
+    """Only the native ``kanban_complete`` tool is a completion attempt.
+
+    Completion verification is scoped to kanban transitions: tool arguments
+    that merely MENTION completion machinery are ordinary work. The removed
+    content-marker scan treated any write_file/execute_code/skill_manage/
+    delegate_task/kanban_comment body containing "kanban_complete" as a
+    completion attempt; a stale run_binding then surfaced as a "Nerve
+    controller could not verify completion" block (64 occurrences on
+    2026-12-06). Invocation-shaped escape attempts are fenced at the
+    authority layer instead (see ``_kanban_authority_bypass``).
+    """
+    return str(tool_name or "") == "kanban_complete"
 
 
 def _native_completion_args(sup, identity, proposal: dict[str, Any], verdict) -> dict[str, Any]:
@@ -592,6 +603,38 @@ def pre_tool_call(tool_name: str, args: dict, task_id: str | None = None, sessio
                     "tool_name": name,
                 },
             )
+        except ValueError as exc:
+            if _STALE_RUN_MARKER not in str(exc):
+                return {
+                    "action": "block",
+                    "message": f"Nerve controller could not verify completion: {type(exc).__name__}: {exc}",
+                    "rule_key": "jev:work-completion-error",
+                }
+            # D3: a stale binding means the dispatcher re-claimed this card
+            # for a newer run. The stale-run guard must keep refusing; give
+            # the worker one dedicated, self-terminating instruction instead
+            # of the generic verify-error, and record the block as its own
+            # diagnostic.
+            try:
+                from .models import utc_now
+                sup.store.add_diagnostic(
+                    task_id=identity.task_id, run_id=identity.run_id,
+                    kind="completion_stale_run_blocked",
+                    payload={"error": f"{type(exc).__name__}: {exc}", "tool_name": name},
+                    created_at=utc_now(),
+                )
+            except Exception:
+                pass
+            return {
+                "action": "block",
+                "message": (
+                    "Nerve cannot verify completion for this run: its supervision binding is stale "
+                    "(this card was re-claimed for a newer run). STOP completion attempts now - the "
+                    "dispatcher owns the lifecycle for the current run. Do not retry kanban_complete "
+                    "and do not search for or script alternate completion paths."
+                ),
+                "rule_key": "jev:work-completion-stale-run",
+            }
         except Exception as exc:
             return {
                 "action": "block",
