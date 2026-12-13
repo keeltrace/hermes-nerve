@@ -102,12 +102,15 @@ class Dev15ControllerCompletionTests(unittest.TestCase):
         self.assertEqual(len(retries), 1)
         self.assertEqual(self._state(), "COMPLETED")
 
-    def test_pair3_cli_completion_attempt_is_converted_to_controller_completion(self):
+    def test_pair3_cli_completion_attempt_is_authority_blocked(self):
+        # Plan #4180 D1/R3: completion intent is name-only (native kanban_complete
+        # tool); a CLI completion attempt is now fenced at the authority layer
+        # instead of being converted into controller completion.
         calls = []
         runtime.set_tool_dispatcher(lambda name, args: calls.append((name, args)) or {"ok": True, "status": "done"})
         env = dict(self.env)
         env["HERMES_DELEGATED_CHILD_CONTEXT"] = "1"
-        with patch.object(self.sup, "verify_completion", return_value=self.verdict), patch.dict(os.environ, env, clear=False):
+        with patch.object(self.sup, "verify_completion", return_value=self.verdict) as mocked_verify, patch.dict(os.environ, env, clear=False):
             response = hooks.pre_tool_call(
                 "terminal",
                 {"command": "hermes kanban --board example complete t --summary done"},
@@ -115,10 +118,11 @@ class Dev15ControllerCompletionTests(unittest.TestCase):
                 session_id="s",
             )
         self.assertEqual(response.get("action"), "block")
-        self.assertEqual(response.get("rule_key"), "jev:work-controller-completion")
-        self.assertIn("controller completed", response.get("message", ""))
-        self.assertEqual([name for name, _ in calls], ["kanban_complete"])
-        self.assertEqual(self._state(), "COMPLETED")
+        self.assertEqual(response.get("rule_key"), "jev:work-kanban-authority")
+        self.assertIn("controller-owned native lifecycle dispatch", response.get("message", ""))
+        self.assertEqual(mocked_verify.call_count, 0)
+        self.assertEqual(calls, [])
+        self.assertIsNone(self._state())
 
     def test_direct_worker_kanban_complete_is_controller_owned(self):
         calls = []
