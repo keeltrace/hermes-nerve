@@ -825,9 +825,16 @@ def _nerve_observe_and_act(sup, identity, *, lifecycle_state: str = "") -> dict[
             try:
                 forecast = forecast_extension(sup, identity, cfg=cfg)
             except Exception as exc:
+                # Provider outage is not evidence the run needs orchestrator
+                # review: record a neutral caveat instead of fabricating MAYBE,
+                # which reclaims the run (ORCH_REVIEW) and persists a MAYBE that
+                # re-triggers it every cycle. The deterministic economic fences
+                # in evaluate() (emergency spend, extension exhaustion, runaway
+                # loop) are Jev-independent and remain in force.
                 forecast = {
-                    "value": "MAYBE", "confidence": 0.0,
-                    "reason": f"forecast unavailable: {type(exc).__name__}: {exc}",
+                    "value": "UNAVAILABLE", "confidence": 0.0,
+                    "provider_unavailable": True,
+                    "reason": f"forecast unavailable (degraded to neutral): {type(exc).__name__}: {exc}",
                     "created_at": utc_now(),
                 }
             min_conf = float(cfg.get("nerve_extension_min_confidence", 0.60))
@@ -839,6 +846,10 @@ def _nerve_observe_and_act(sup, identity, *, lifecycle_state: str = "") -> dict[
                 task_id=identity.task_id, run_id=identity.run_id, kind="nerve_budget_forecast",
                 payload=forecast, created_at=utc_now(),
             )
+            if str(forecast.get("value") or "").upper() == "UNAVAILABLE":
+                # Neutral degradation: no extension, no review handoff, no
+                # fabricated NO directive; the outage is recorded above.
+                return {**payload, "forecast": forecast}
             value = str(forecast.get("value") or "MAYBE").upper()
             if value == "YES":
                 base = max(1, int(forecast.get("base_token_target") or decision.base_token_target or decision.token_target))

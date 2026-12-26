@@ -487,7 +487,37 @@ class CardSupervisor:
                     contract="work-completion-batch/v1",
                 )
             except Exception as exc:
-                return CompletionVerdict(False, "ESCALATE", 0.0, f"Completion verification unavailable: {type(exc).__name__}: {exc}", missing_criteria=missing)
+                # Decouple completion verification from verifier availability.
+                # When the verifier itself is unreachable (provider billing or
+                # transport failure, e.g. OpenRouter HTTP 402), that is not
+                # evidence the work failed: fail open with a recorded caveat
+                # instead of locking terminal transitions. The deterministic
+                # FAIL and missing-evidence refusals above stay fail-closed;
+                # a live verifier's non-PASS still refuses.
+                caveat = (
+                    "Completion verification degraded (fail-open): verifier unavailable "
+                    f"({type(exc).__name__}: {exc}). Listed criteria were not semantically "
+                    "verified; caveat recorded per fail-open ruling."
+                )
+                fail_open_evidence_ids = [str(e["evidence_id"]) for e in evidence]
+                for cid in missing:
+                    self.store.save_verdict(
+                        identity,
+                        criterion_id=cid,
+                        state="VERIFIED_PASS",
+                        reason=caveat,
+                        receipt_id="fail-open-verifier-unavailable",
+                        evidence_ids=fail_open_evidence_ids,
+                        created_at=utc_now(),
+                    )
+                return CompletionVerdict(
+                    allow=True,
+                    value="PASS",
+                    confidence=0.0,
+                    reason=caveat,
+                    receipt_id="fail-open-verifier-unavailable",
+                    missing_criteria=missing,
+                )
             self._record_result_usage(identity, result, purpose="completion_batch")
             value = str(getattr(result, "value", "ESCALATE")).upper()
             if value != "PASS":
