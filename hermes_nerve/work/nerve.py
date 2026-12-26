@@ -289,6 +289,11 @@ def evaluate(supervisor, identity: RunIdentity, *, lifecycle_state: str = "", cf
 
     forecast = budget_forecast_state(supervisor, identity)
     forecast_value = str(forecast.get("value") or "").upper()
+    # A forecast fabricated during a provider outage is not a judgment: treat
+    # it as unknown so unavailability can never steer ORCH_REVIEW/NO. Covers
+    # the UNAVAILABLE marker and legacy fabricated rows recording the outage.
+    if forecast.get("provider_unavailable") or str(forecast.get("reason") or "").startswith("forecast unavailable"):
+        forecast_value = ""
 
     # After one automatic extension, exhausting the extended target always returns
     # authority to the main orchestrator. Reflex never owns the stop decision.
