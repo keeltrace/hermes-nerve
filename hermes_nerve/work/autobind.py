@@ -256,18 +256,22 @@ def ensure_kanban_binding(supervisor, *, task_id: str = "", session_id: str = ""
         # or wrong board pin). A lingering session must not keep supervising
         # it: after a second consecutive miss, release the local live rows so
         # autobind retries and stale challenges stop. Contracts, evidence and
-        # events are kept for audit.
+        # events are kept for audit. The counter is deliberately NOT popped
+        # after a release: once the live rows are gone, further misses must
+        # stay quiet instead of re-arming the diagnostic every turn.
         hits = _MISSING_TASK_HITS.get(tid, 0) + 1
         if len(_MISSING_TASK_HITS) > 512:
             _MISSING_TASK_HITS.clear()
         _MISSING_TASK_HITS[tid] = hits
-        if hits >= 2 and supervisor.store.current_identity(tid) is not None:
-            supervisor.store.release_task(tid)
-            supervisor.store.add_diagnostic(
-                task_id=tid, kind="autobind_stale_state_released",
-                payload={"misses": hits}, created_at=utc_now(),
-            )
-            _MISSING_TASK_HITS.pop(tid, None)
+        if hits >= 2:
+            if supervisor.store.current_identity(tid) is not None:
+                supervisor.store.release_task(tid)
+                supervisor.store.add_diagnostic(
+                    task_id=tid, kind="autobind_stale_state_released",
+                    payload={"misses": hits}, created_at=utc_now(),
+                )
+            # else: live rows were already released on an earlier pass -
+            # stay quiet instead of flooding diagnostics every turn.
         else:
             supervisor.store.add_diagnostic(
                 task_id=tid, kind="autobind_task_missing", payload={}, created_at=utc_now(),

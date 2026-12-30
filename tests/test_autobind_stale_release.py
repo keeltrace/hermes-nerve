@@ -50,6 +50,10 @@ class AutobindStaleReleaseTests(unittest.TestCase):
         ident = RunIdentity(tid, 641, active.contract_hash, "claim-1", "worker-a")
         sup.bind_run(ident)
         self.assertIsNotNone(sup.store.current_identity(tid))
+        sup.store.save_run_context(
+            ident, workspace_path="", base_revision="",
+            session_id="s-fixture", bound_at="2026-12-30T08:27:45+00:00",
+        )
 
     def _clean_env(self):
         return {k: v for k, v in os.environ.items() if k not in KEYS}
@@ -69,6 +73,11 @@ class AutobindStaleReleaseTests(unittest.TestCase):
                 # Second miss: live rows released.
                 self.assertIsNone(sup.store.current_identity("t_stale"))
             with sup.store.read() as con:
+                for table in ("run_bindings", "active_contracts", "run_context"):
+                    n = con.execute(
+                        f"SELECT COUNT(*) FROM {table} WHERE task_id=?", ("t_stale",)
+                    ).fetchone()[0]
+                    self.assertEqual(n, 0, f"{table} must be empty after release")
                 contracts = con.execute(
                     "SELECT COUNT(*) FROM contracts WHERE task_id=?", ("t_stale",)
                 ).fetchone()[0]
@@ -78,6 +87,31 @@ class AutobindStaleReleaseTests(unittest.TestCase):
             self.assertGreaterEqual(contracts, 1)  # audit trail kept
             self.assertIn("autobind_task_missing", kinds)
             self.assertIn("autobind_stale_state_released", kinds)
+
+    def test_misses_stay_quiet_after_release(self):
+        with tempfile.TemporaryDirectory() as td:
+            sup = self._sup(td)
+            self._bind_live_rows(sup)
+            autobind._MISSING_TASK_HITS.clear()
+            self.addCleanup(autobind._MISSING_TASK_HITS.clear)
+            with patch.dict(os.environ, self._clean_env(), clear=True), \
+                    patch.object(autobind, "_load_canonical_task", return_value=None):
+                ensure_kanban_binding(sup, task_id="t_stale", session_id="s1")
+                ensure_kanban_binding(sup, task_id="t_stale", session_id="s1")  # release
+                with sup.store.read() as con:
+                    before = con.execute(
+                        "SELECT COUNT(*) FROM supervision_diagnostics"
+                        " WHERE task_id=? AND kind='autobind_task_missing'",
+                        ("t_stale",)).fetchone()[0]
+                ensure_kanban_binding(sup, task_id="t_stale", session_id="s1")
+                ensure_kanban_binding(sup, task_id="t_stale", session_id="s1")
+                with sup.store.read() as con:
+                    after = con.execute(
+                        "SELECT COUNT(*) FROM supervision_diagnostics"
+                        " WHERE task_id=? AND kind='autobind_task_missing'",
+                        ("t_stale",)).fetchone()[0]
+            self.assertEqual(before, 1)
+            self.assertEqual(after, before)  # no diagnostic flood after release
 
     def test_single_miss_keeps_live_rows(self):
         with tempfile.TemporaryDirectory() as td:
