@@ -296,6 +296,11 @@ def requested_paths(user_message: str) -> tuple[str, ...]:
         raw = match.group(1)
         if re.fullmatch(r"v?\d+(?:\.\d+)+", raw, flags=re.IGNORECASE):
             continue
+        # Measurement values such as "14.8s" or "10.9s" are prose, not file
+        # targets; letting them through makes the progress gate compare real
+        # edits against nonsense targets (2026-12-30 incident).
+        if re.fullmatch(r"v?\d+(?:\.\d+)?[a-z]{0,2}", raw, flags=re.IGNORECASE):
+            continue
         # Numeric ranges such as Python 3.10-3.14 are not requested files.
         # Retain explicit files, including ./3.10-3.14 or "file 3.10-3.14".
         if re.fullmatch(r"\d+(?:\.\d+)+-\d+(?:\.\d+)+", raw):
@@ -524,7 +529,31 @@ def mutation_paths(tool_name: str, args: dict[str, Any] | None = None) -> tuple[
     return tuple(paths[:32])
 
 
-def mutation_is_relevant(tool_name: str, args: dict[str, Any] | None, requested: tuple[str, ...]) -> bool:
+def _path_under_workspace(path: str, workspace: str) -> bool:
+    """True when an absolute path resolves inside the kanban task workspace."""
+    if not workspace:
+        return False
+    try:
+        candidate = Path(str(path)).expanduser()
+        if not candidate.is_absolute():
+            return False
+        root = Path(str(workspace)).expanduser()
+        if not root.is_absolute():
+            return False
+        resolved = candidate.resolve()
+        root_resolved = root.resolve()
+        return resolved == root_resolved or root_resolved in resolved.parents
+    except (OSError, ValueError):
+        return False
+
+
+def mutation_is_relevant(
+    tool_name: str,
+    args: dict[str, Any] | None,
+    requested: tuple[str, ...],
+    *,
+    workspace: str = "",
+) -> bool:
     if tool_kind(tool_name, args) != "mutation":
         return False
     paths = mutation_paths(tool_name, args)
@@ -532,6 +561,12 @@ def mutation_is_relevant(tool_name: str, args: dict[str, Any] | None, requested:
         # A concrete mutation with no inspectable path is allowed but does not
         # prove semantic progress when the task names target files.
         return not requested
+    if workspace and any(_path_under_workspace(p, workspace) for p in paths):
+        # A mutation inside the task's own kanban workspace is task-relevant
+        # by definition, even when requested_paths extraction missed it
+        # (2026-12-30 incident: the worker edited workspace files while
+        # requested_paths held measurement tokens instead of file targets).
+        return True
     if requested:
         for path in paths:
             if any(_same_or_related(path, target) for target in requested):
@@ -540,10 +575,17 @@ def mutation_is_relevant(tool_name: str, args: dict[str, Any] | None, requested:
     return any(not _looks_like_scratch(path) for path in paths)
 
 
-def changed_paths_relevant(changed_paths: list[str] | tuple[str, ...], requested: tuple[str, ...]) -> bool:
+def changed_paths_relevant(
+    changed_paths: list[str] | tuple[str, ...],
+    requested: tuple[str, ...],
+    *,
+    workspace: str = "",
+) -> bool:
     normalized = tuple(p for p in (_normalize_path(x) for x in changed_paths) if p)
     if not normalized:
         return False
+    if workspace and any(_path_under_workspace(p, workspace) for p in normalized):
+        return True
     if requested:
         return any(_same_or_related(path, target) for path in normalized for target in requested)
     return any(not _looks_like_scratch(path) for path in normalized)

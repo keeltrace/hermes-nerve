@@ -315,6 +315,20 @@ class SupervisionStore:
                 (identity.task_id, identity.run_id, identity.contract_hash, identity.claim_identity, identity.worker_id, bound_at),
             )
 
+    def release_task(self, task_id: str) -> None:
+        """Drop live supervision rows for a task that no longer has a run.
+
+        Contracts, evidence and work events are kept for audit; only the
+        live binding, active contract and run context rows are removed so a
+        stale session stops supervising a task it no longer owns (2026-12-30
+        incident: bindings outlived task completion and ownership handoff,
+        producing endless autobind_task_missing/challenge_stale loops).
+        """
+        with self.transaction() as con:
+            con.execute("DELETE FROM run_bindings WHERE task_id=?", (task_id,))
+            con.execute("DELETE FROM active_contracts WHERE task_id=?", (task_id,))
+            con.execute("DELETE FROM run_context WHERE task_id=?", (task_id,))
+
     def current_identity(self, task_id: str) -> RunIdentity | None:
         with self.read() as con:
             row = con.execute("SELECT * FROM run_bindings WHERE task_id=?", (task_id,)).fetchone()
