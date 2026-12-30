@@ -260,6 +260,7 @@ class TurnState:
     change_required: bool = False
     verification_required: bool = False
     requested_paths: tuple[str, ...] = ()
+    workspace: str = ""
     tool_actions: int = 0
     mutation_attempts: int = 0
     relevant_mutation_attempts: int = 0
@@ -452,6 +453,7 @@ class NervousSystem:
                 change_required=progress_change_required(user_message),
                 verification_required=progress_verification_required(user_message),
                 requested_paths=progress_requested_paths(user_message),
+                workspace=str(os.getenv("HERMES_KANBAN_WORKSPACE") or ""),
             )
             self._turns[tid] = state
             if session_id:
@@ -1007,7 +1009,8 @@ class NervousSystem:
                 kind = tool_kind(tool_name, args)
                 if kind == "mutation":
                     state.mutation_attempts += 1
-                    if mutation_is_relevant(tool_name, args, state.requested_paths):
+                    if mutation_is_relevant(tool_name, args, state.requested_paths,
+                                           workspace=state.workspace):
                         state.relevant_mutation_attempts += 1
                 elif (kind == "test" and test_succeeded(status, result, error_message)
                       and not test_result_masked(str((args or {}).get("command") or ""))):
@@ -1178,7 +1181,8 @@ class NervousSystem:
             progress_control = directive.source == "local-progress-stall" and directive.control in BLOCKING_CONTROLS
             environment_control = directive.source == "local-environment-thrash" and directive.control in BLOCKING_CONTROLS
             mutation = tool_kind(tool_name, args) == "mutation"
-            relevant_mutation = mutation_is_relevant(tool_name, args, state.requested_paths) if mutation else False
+            relevant_mutation = mutation_is_relevant(tool_name, args, state.requested_paths,
+                                                     workspace=state.workspace) if mutation else False
             if not directive.delivered:
                 directive.delivered = True
                 self._metrics["controls_delivered"] += 1
@@ -1577,7 +1581,8 @@ class NervousSystem:
         changed_paths_present = "changed_paths" in kwargs
         changed_paths = list(kwargs.get("changed_paths") or [])
         coding_change = state.change_required and (bool(kwargs.get("coding")) or changed_paths_present)
-        relevant_persisted = changed_paths_relevant(changed_paths, state.requested_paths) if changed_paths_present else None
+        relevant_persisted = changed_paths_relevant(changed_paths, state.requested_paths,
+                                                    workspace=state.workspace) if changed_paths_present else None
         with self._lock:
             no_relevant_attempt = coding_change and state.relevant_mutation_attempts == 0
             no_relevant_persisted = coding_change and relevant_persisted is False

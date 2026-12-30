@@ -24,6 +24,11 @@ class _LocalAccept:
     receipt_id: str = "local-structured-dod"
 
 
+# Consecutive canonical-task misses per task id; the second miss releases
+# stale live supervision rows (see the task-is-None branch below).
+_MISSING_TASK_HITS: dict[str, int] = {}
+
+
 def parse_checkpoint_fractions(raw: str) -> tuple[float, ...]:
     values: list[float] = []
     for part in str(raw or "").split(","):
@@ -247,8 +252,28 @@ def ensure_kanban_binding(supervisor, *, task_id: str = "", session_id: str = ""
         )
         return None
     if task is None:
-        supervisor.store.add_diagnostic(task_id=tid, kind="autobind_task_missing", payload={}, created_at=utc_now())
+        # The canonical board no longer knows this task (completed, deleted,
+        # or wrong board pin). A lingering session must not keep supervising
+        # it: after a second consecutive miss, release the local live rows so
+        # autobind retries and stale challenges stop. Contracts, evidence and
+        # events are kept for audit.
+        hits = _MISSING_TASK_HITS.get(tid, 0) + 1
+        if len(_MISSING_TASK_HITS) > 512:
+            _MISSING_TASK_HITS.clear()
+        _MISSING_TASK_HITS[tid] = hits
+        if hits >= 2 and supervisor.store.current_identity(tid) is not None:
+            supervisor.store.release_task(tid)
+            supervisor.store.add_diagnostic(
+                task_id=tid, kind="autobind_stale_state_released",
+                payload={"misses": hits}, created_at=utc_now(),
+            )
+            _MISSING_TASK_HITS.pop(tid, None)
+        else:
+            supervisor.store.add_diagnostic(
+                task_id=tid, kind="autobind_task_missing", payload={}, created_at=utc_now(),
+            )
         return None
+    _MISSING_TASK_HITS.pop(tid, None)
     scope = _validate_canonical_scope(supervisor, task_id=tid, task=task, session_id=session_id)
     if scope is None:
         return None
